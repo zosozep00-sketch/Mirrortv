@@ -1113,8 +1113,9 @@ struct DocumentPicker: UIViewControllerRepresentable {
 // MARK: - Spotify dentro l'app
 
 // Una sola web view condivisa: chiudendo la scheda la pagina (e il login) restano aperti
-final class SpotifyWeb: NSObject, WKUIDelegate {
+final class SpotifyWeb: NSObject, ObservableObject, WKUIDelegate, WKNavigationDelegate {
     static let shared = SpotifyWeb()
+    @Published var status = "Caricamento..."
 
     lazy var webView: WKWebView = {
         let config = WKWebViewConfiguration()
@@ -1122,13 +1123,43 @@ final class SpotifyWeb: NSObject, WKUIDelegate {
         config.mediaTypesRequiringUserActionForPlayback = []
         let view = WKWebView(frame: .zero, configuration: config)
         view.uiDelegate = self
+        view.navigationDelegate = self
         view.allowsBackForwardNavigationGestures = true
-        view.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        view.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        load(in: view)
+        return view
+    }()
+
+    private func load(in view: WKWebView) {
+        status = "Caricamento..."
         if let url = URL(string: "https://open.spotify.com") {
             view.load(URLRequest(url: url))
         }
-        return view
-    }()
+    }
+
+    func reload() { load(in: webView) }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Controllo se la pagina ha davvero del testo visibile
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            webView.evaluateJavaScript("document.body ? document.body.innerText.trim().length : 0") { result, _ in
+                let length = result as? Int ?? 0
+                self.status = length > 0 ? "" : "Pagina vuota: \(webView.url?.absoluteString ?? "?")"
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        status = "Errore: \(error.localizedDescription)"
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        status = "Errore: \(error.localizedDescription)"
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        status = "La pagina si è chiusa, tocca Ricarica"
+    }
 
     // Le finestre nuove (es. login) si aprono nella stessa vista
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
@@ -1145,10 +1176,23 @@ struct SpotifyWebView: UIViewRepresentable {
 
 struct SpotifySheet: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var web = SpotifyWeb.shared
 
     var body: some View {
         NavigationView {
-            SpotifyWebView()
+            VStack(spacing: 0) {
+                if !web.status.isEmpty {
+                    Text(web.status).font(.caption).padding(6)
+                }
+                HStack(spacing: 20) {
+                    Button("Ricarica") { web.reload() }
+                    Button("Apri app Spotify") {
+                        if let url = URL(string: "spotify://") { UIApplication.shared.open(url) }
+                    }
+                }
+                .font(.caption.bold()).padding(6)
+                SpotifyWebView()
+            }
                 .navigationTitle("Spotify")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
