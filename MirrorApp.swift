@@ -6,6 +6,7 @@ import AVKit
 import AVFoundation
 import PhotosUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 // MARK: - Rete
 
@@ -743,6 +744,8 @@ struct HomeMirrorView: View {
                     }
                     .buttonStyle(.bordered)
                 }
+
+                LockedCastSection()
 
                 DevicesSection()
 
@@ -1955,6 +1958,262 @@ struct MirrorTVApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+        }
+    }
+}
+
+// MARK: - TV a telefono bloccato (la TV riproduce direttamente il file)
+
+final class LockedCast: ObservableObject {
+    static let shared = LockedCast()
+    let port: UInt16 = 8081
+    @Published private(set) var fileName: String?
+
+    private var listenFD: Int32 = -1
+    private var silence: AVAudioPlayer?
+    private let lock = NSLock()
+    private var current: URL?
+
+    private var currentURL: URL? {
+        lock.lock(); defer { lock.unlock() }
+        return current
+    }
+
+    private func setCurrent(_ url: URL?) {
+        lock.lock(); current = url; lock.unlock()
+        fileName = url?.lastPathComponent
+    }
+
+    init() {
+        // Dopo una telefonata o una sveglia riparte l'audio silenzioso
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
+                                               object: nil, queue: .main) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            if raw == AVAudioSession.InterruptionType.ended.rawValue { self?.silence?.play() }
+        }
+    }
+
+    func start(_ url: URL) {
+        setCurrent(url)
+        CastAlert.shared.setUp()
+        keepAlive()
+        if listenFD < 0 { openServer() }
+    }
+
+    func stop() {
+        if listenFD >= 0 { close(listenFD); listenFD = -1 }
+        silence?.stop()
+        silence = nil
+        CastAlert.shared.clear()
+        setCurrent(nil)
+    }
+
+    // Un secondo di silenzio in ciclo: tiene l'app attiva anche a schermo bloccato
+    private func keepAlive() {
+        var wav = Data()
+        func text(_ s: String) { wav.append(contentsOf: Array(s.utf8)) }
+        func num(_ v: Int, _ bytes: Int) {
+            for i in 0..<bytes { wav.append(UInt8((v >> (8 * i)) & 0xff)) }
+        }
+        text("RIFF"); num(36 + 16000, 4); text("WAVEfmt ")
+        num(16, 4); num(1, 2); num(1, 2); num(8000, 4); num(16000, 4); num(2, 2); num(16, 2)
+        text("data"); num(16000, 4)
+        wav.append(Data(count: 16000))
+        try? AVAudioSession.sharedInstance().setCategory(.playback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        silence = try? AVAudioPlayer(data: wav)
+        silence?.numberOfLoops = -1
+        silence?.play()
+    }
+
+    private func openServer() {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 8) == 0 else { close(fd); return }
+        listenFD = fd
+        Thread.detachNewThread { [self] in
+            while true {
+                let client = accept(fd, nil, nil)
+                if client < 0 { break }
+                Thread.detachNewThread { [self] in handle(client) }
+            }
+        }
+    }
+
+    private func write(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let n = send(fd, base + sent, raw.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func handle(_ client: Int32) {
+        defer { close(client) }
+        var yes: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = recv(client, &buf, buf.count, 0)
+        guard n > 0, let url = currentURL else { return }
+        let request = String(decoding: buf[0..<n], as: UTF8.self)
+        let parts = request.split(separator: " ")
+        guard parts.count > 1 else { return }
+        if parts[1].hasPrefix("/media") {
+            sendFile(client, url, request: request, headOnly: parts[0] == "HEAD")
+        } else {
+            let tag = ["mp3", "m4a", "aac", "wav"].contains(url.pathExtension.lowercased()) ? "audio" : "video"
+            let page = "<!doctype html><meta charset=utf-8><title>Mirror TV</title><body style='margin:0;background:#000'><\(tag) src='/media?t=\(Date().timeIntervalSince1970)' controls autoplay style='width:100vw;height:100vh'></\(tag)>"
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(page.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            _ = write(client, Data((head + page).utf8))
+        }
+    }
+
+    // Invia il file a pezzi, rispettando le richieste "Range" (servono per avanti e indietro)
+    private func sendFile(_ client: Int32, _ url: URL, request: String, headOnly: Bool) {
+        guard let file = try? FileHandle(forReadingFrom: url),
+              let size = try? file.seekToEnd(), size > 0 else { return }
+        defer { try? file.close() }
+        var first: UInt64 = 0
+        var last = size - 1
+        var partial = false
+        if let line = request.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range:") }),
+           let spec = line.components(separatedBy: "bytes=").last {
+            let ends = spec.components(separatedBy: "-")
+            if let a = UInt64(ends[0]) {
+                first = a
+                if ends.count > 1, let b = UInt64(ends[1]) { last = min(b, last) }
+                partial = true
+            } else if ends.count > 1, let tail = UInt64(ends[1]) {
+                first = size - min(tail, size)
+                partial = true
+            }
+        }
+        guard first <= last else {
+            _ = write(client, Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(size)\r\nConnection: close\r\n\r\n".utf8))
+            return
+        }
+        let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        var head = "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\nContent-Type: \(type)\r\nAccept-Ranges: bytes\r\nContent-Length: \(last - first + 1)\r\nConnection: close\r\n"
+        if partial { head += "Content-Range: bytes \(first)-\(last)/\(size)\r\n" }
+        guard write(client, Data((head + "\r\n").utf8)), !headOnly,
+              (try? file.seek(toOffset: first)) != nil else { return }
+        var left = last - first + 1
+        while left > 0 {
+            guard let chunk = try? file.read(upToCount: Int(min(left, 262_144))), !chunk.isEmpty,
+                  write(client, chunk) else { return }
+            left -= UInt64(chunk.count)
+        }
+    }
+}
+
+struct LockedCastSection: View {
+    @ObservedObject private var cast = LockedCast.shared
+    @State private var showPicker = false
+
+    private var savedFiles: [String] {
+        let all = (try? FileManager.default.contentsOfDirectory(atPath: AppStorageFiles.mediaDirectory.path)) ?? []
+        let playable = ["mp4", "mov", "m4v", "mp3", "m4a", "aac", "wav"]
+        return all.filter { playable.contains(($0 as NSString).pathExtension.lowercased()) }.sorted()
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            BilingualLabel(it: "TV a telefono bloccato (video e musica)",
+                           en: "TV with locked phone (video and music)", font: .subheadline.bold())
+            HStack {
+                Button("Da File") { showPicker = true }.buttonStyle(.bordered)
+                Menu("Già caricati") {
+                    ForEach(savedFiles, id: \.self) { name in
+                        Button(name) { cast.start(AppStorageFiles.url(for: name)) }
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+            if let name = cast.fileName {
+                Text(name).font(.caption).lineLimit(1)
+                Text("http://\(localIPAddress() ?? "?"):\(String(cast.port))")
+                    .font(.system(.body, design: .monospaced)).bold()
+                Text("Apri (o ricarica) questo indirizzo sulla TV, poi puoi bloccare il telefono.")
+                    .font(.caption2).foregroundColor(.secondary).multilineTextAlignment(.center)
+                Button("Ferma", role: .destructive) { cast.stop() }
+            }
+        }
+        .sheet(isPresented: $showPicker) {
+            DocumentPicker(contentTypes: [.movie, .audio],
+                           onPick: { urls in
+                               showPicker = false
+                               if let u = urls.first, let name = AppStorageFiles.importFile(u) {
+                                   cast.start(AppStorageFiles.url(for: name))
+                               }
+                           },
+                           onCancel: { showPicker = false })
+        }
+    }
+}
+
+// Avviso al blocco schermo: continuare o interrompere?
+final class CastAlert: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = CastAlert()
+    private let id = "mirrortv.cast"
+    private var observing = false
+
+    func setUp() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        let keep = UNNotificationAction(identifier: "keep", title: "Continua", options: [])
+        let stop = UNNotificationAction(identifier: "stop", title: "Interrompi", options: [.destructive])
+        center.setNotificationCategories([UNNotificationCategory(identifier: id, actions: [keep, stop],
+                                                                 intentIdentifiers: [], options: [])])
+        guard !observing else { return }
+        observing = true
+        // Scatta al blocco schermo e anche quando si passa a un'altra app
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.ask()
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.clear()
+        }
+    }
+
+    private func ask() {
+        guard LockedCast.shared.fileName != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Trasmissione in corso"
+        content.body = "Vuoi interromperla? Tieni premuto per scegliere."
+        content.categoryIdentifier = id
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+
+    func clear() {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            if response.actionIdentifier == "stop" { LockedCast.shared.stop() }
+            completionHandler()
         }
     }
 }
