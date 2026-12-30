@@ -1239,6 +1239,7 @@ struct MusicPlayerView: View {
     @State private var isPlaying = false
     @State private var showFileImporter = false
     @State private var showSpotify = false
+    @State private var showCastInfo = false
     @State private var progress: Double = 0
     @State private var duration: Double = 1
 
@@ -1349,6 +1350,18 @@ struct MusicPlayerView: View {
                                 }
                                 .buttonStyle(.plain)
 
+                                Button {
+                                    if let file = item.fileName {
+                                        player?.pause()
+                                        isPlaying = false
+                                        LockedCast.shared.start(AppStorageFiles.url(for: file))
+                                        showCastInfo = true
+                                    }
+                                } label: {
+                                    Image(systemName: "tv").foregroundColor(.blue).padding(8)
+                                }
+                                .buttonStyle(.plain)
+
                                 Button { removeTrack(at: idx) } label: {
                                     Image(systemName: "trash").foregroundColor(.red).padding(8)
                                 }
@@ -1370,6 +1383,11 @@ struct MusicPlayerView: View {
                            onCancel: { showFileImporter = false })
         }
         .fullScreenCover(isPresented: $showSpotify) { SpotifySheet() }
+        .alert("TV a telefono bloccato", isPresented: $showCastInfo) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Apri o ricarica sulla TV http://\(localIPAddress() ?? "?"):\(String(LockedCast.shared.port)) e poi blocca il telefono.")
+        }
         .onReceive(timer) { _ in
             if let p = player, p.isPlaying {
                 progress = p.currentTime
@@ -1484,6 +1502,7 @@ struct GalleryMediaCastView: View {
     @State private var selectedImage: UIImage?
     @State private var picker: GalleryPicker?
     @State private var showPlayer = false
+    @State private var showCastInfo = false
 
     // Aspetta che il selettore si sia chiuso prima di aprire il player
     private func presentPlayerSoon() {
@@ -1594,6 +1613,16 @@ struct GalleryMediaCastView: View {
                                 }
                                 .buttonStyle(.plain)
 
+                                if item.kind == .video, let file = item.fileName {
+                                    Button {
+                                        LockedCast.shared.start(AppStorageFiles.url(for: file))
+                                        showCastInfo = true
+                                    } label: {
+                                        Image(systemName: "tv").foregroundColor(.blue).padding(8)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
                                 Button { store.remove(item) } label: {
                                     Image(systemName: "trash").foregroundColor(.red).padding(8)
                                 }
@@ -1605,6 +1634,11 @@ struct GalleryMediaCastView: View {
                 }
             }
             .padding(.vertical)
+        }
+        .alert("TV a telefono bloccato", isPresented: $showCastInfo) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Apri o ricarica sulla TV http://\(localIPAddress() ?? "?"):\(String(LockedCast.shared.port)) e poi blocca il telefono.")
         }
         .sheet(item: $picker) { kind in
             switch kind {
