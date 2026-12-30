@@ -1110,6 +1110,64 @@ struct DocumentPicker: UIViewControllerRepresentable {
     }
 }
 
+// MARK: - Spotify dentro l'app
+
+// Una sola web view condivisa: chiudendo la scheda la pagina (e il login) restano aperti
+final class SpotifyWeb: NSObject, WKUIDelegate {
+    static let shared = SpotifyWeb()
+
+    lazy var webView: WKWebView = {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.uiDelegate = self
+        view.allowsBackForwardNavigationGestures = true
+        view.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        if let url = URL(string: "https://open.spotify.com") {
+            view.load(URLRequest(url: url))
+        }
+        return view
+    }()
+
+    // Le finestre nuove (es. login) si aprono nella stessa vista
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil { webView.load(navigationAction.request) }
+        return nil
+    }
+}
+
+struct SpotifyWebView: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView { SpotifyWeb.shared.webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+struct SpotifySheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationView {
+            SpotifyWebView()
+                .navigationTitle("Spotify")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        BroadcastPicker(size: 36).frame(width: 36, height: 36)
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("Chiudi") { dismiss() }
+                    }
+                }
+        }
+        .navigationViewStyle(.stack)
+        .onAppear {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+    }
+}
+
 // MARK: - Musica
 
 final class PlayerDelegate: NSObject, AVAudioPlayerDelegate {
@@ -1127,6 +1185,7 @@ struct MusicPlayerView: View {
     @State private var playerDelegate = PlayerDelegate()
     @State private var isPlaying = false
     @State private var showFileImporter = false
+    @State private var showSpotify = false
     @State private var progress: Double = 0
     @State private var duration: Double = 1
 
@@ -1196,11 +1255,9 @@ struct MusicPlayerView: View {
                         .background(Color.blue).foregroundColor(.white).cornerRadius(12)
                     }
                     Button {
-                        if let url = URL(string: "spotify://"), UIApplication.shared.canOpenURL(url) {
-                            UIApplication.shared.open(url)
-                        } else if let web = URL(string: "https://spotify.com") {
-                            UIApplication.shared.open(web)
-                        }
+                        player?.pause()
+                        isPlaying = false
+                        showSpotify = true
                     } label: {
                         HStack {
                             Image(systemName: "waveform")
@@ -1259,6 +1316,7 @@ struct MusicPlayerView: View {
                            },
                            onCancel: { showFileImporter = false })
         }
+        .sheet(isPresented: $showSpotify) { SpotifySheet() }
         .onReceive(timer) { _ in
             if let p = player, p.isPlaying {
                 progress = p.currentTime
