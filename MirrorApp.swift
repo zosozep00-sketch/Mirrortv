@@ -1964,6 +1964,8 @@ struct MirrorTVApp: App {
 
 // MARK: - TV a telefono bloccato (la TV riproduce direttamente il file)
 
+// MARK: - TV a telefono bloccato (la TV riproduce direttamente il file)
+
 final class LockedCast: ObservableObject {
     static let shared = LockedCast()
     let port: UInt16 = 8081
@@ -1971,6 +1973,8 @@ final class LockedCast: ObservableObject {
 
     private var listenFD: Int32 = -1
     private var silence: AVAudioPlayer?
+    private var keepAliveTimer: Timer?
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private let lock = NSLock()
     private var current: URL?
 
@@ -1985,11 +1989,23 @@ final class LockedCast: ObservableObject {
     }
 
     init() {
-        // Dopo una telefonata o una sveglia riparte l'audio silenzioso
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
                                                object: nil, queue: .main) { [weak self] note in
             let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            if raw == AVAudioSession.InterruptionType.ended.rawValue { self?.silence?.play() }
+            if raw == AVAudioSession.InterruptionType.ended.rawValue {
+                self?.ensureAudioSession()
+                self?.silence?.play()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.beginBgTask()
+            self?.ensureAudioSession()
+            self?.silence?.play()
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.endBgTask()
         }
     }
 
@@ -2001,29 +2017,68 @@ final class LockedCast: ObservableObject {
     }
 
     func stop() {
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
+        endBgTask()
         if listenFD >= 0 { close(listenFD); listenFD = -1 }
         silence?.stop()
         silence = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         CastAlert.shared.clear()
         setCurrent(nil)
     }
 
-    // Un secondo di silenzio in ciclo: tiene l'app attiva anche a schermo bloccato
-    private func keepAlive() {
-        var wav = Data()
-        func text(_ s: String) { wav.append(contentsOf: Array(s.utf8)) }
-        func num(_ v: Int, _ bytes: Int) {
-            for i in 0..<bytes { wav.append(UInt8((v >> (8 * i)) & 0xff)) }
+    private func beginBgTask() {
+        guard fileName != nil, bgTask == .invalid else { return }
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "MirrorTVLockedCast") { [weak self] in
+            self?.endBgTask()
         }
-        text("RIFF"); num(36 + 16000, 4); text("WAVEfmt ")
-        num(16, 4); num(1, 2); num(1, 2); num(8000, 4); num(16000, 4); num(2, 2); num(16, 2)
-        text("data"); num(16000, 4)
-        wav.append(Data(count: 16000))
-        try? AVAudioSession.sharedInstance().setCategory(.playback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        silence = try? AVAudioPlayer(data: wav)
-        silence?.numberOfLoops = -1
+    }
+
+    private func endBgTask() {
+        if bgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+    }
+
+    private func ensureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+        try? session.setActive(true)
+    }
+
+    // Silenzio continuo + watchdog ogni 3s: impedisce ad iOS di sospendere il server HTTP a schermo bloccato
+    private func keepAlive() {
+        ensureAudioSession()
+        if silence == nil {
+            var wav = Data()
+            func text(_ s: String) { wav.append(contentsOf: Array(s.utf8)) }
+            func num(_ v: Int, _ bytes: Int) {
+                for i in 0..<bytes { wav.append(UInt8((v >> (8 * i)) & 0xff)) }
+            }
+            text("RIFF"); num(36 + 88200, 4); text("WAVEfmt ")
+            num(16, 4); num(1, 2); num(1, 2); num(44100, 4); num(88200, 4); num(2, 2); num(16, 2)
+            text("data"); num(88200, 4)
+            wav.append(Data(count: 88200))
+            silence = try? AVAudioPlayer(data: wav)
+            silence?.numberOfLoops = -1
+            silence?.volume = 0.01
+            silence?.prepareToPlay()
+        }
         silence?.play()
+
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.fileName != nil else { return }
+            if self.silence?.isPlaying != true {
+                self.ensureAudioSession()
+                self.silence?.play()
+            }
+        }
+        if let t = keepAliveTimer {
+            RunLoop.main.add(t, forMode: .common)
+        }
     }
 
     private func openServer() {
@@ -2084,7 +2139,6 @@ final class LockedCast: ObservableObject {
         }
     }
 
-    // Invia il file a pezzi, rispettando le richieste "Range" (servono per avanti e indietro)
     private func sendFile(_ client: Int32, _ url: URL, request: String, headOnly: Bool) {
         guard let file = try? FileHandle(forReadingFrom: url),
               let size = try? file.seekToEnd(), size > 0 else { return }
