@@ -1121,6 +1121,15 @@ final class SpotifyWeb: NSObject, ObservableObject, WKUIDelegate, WKNavigationDe
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        // La pagina desktop viene rimpicciolita per stare tutta nello schermo verticale.
+        // Valore più alto = tutto più piccolo; più basso = più grande.
+        let fit = """
+        var m = document.querySelector('meta[name=viewport]');
+        if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head.appendChild(m); }
+        m.content = 'width=820';
+        """
+        config.userContentController.addUserScript(
+            WKUserScript(source: fit, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         let view = WKWebView(frame: .zero, configuration: config)
         view.uiDelegate = self
         view.navigationDelegate = self
@@ -1360,7 +1369,7 @@ struct MusicPlayerView: View {
                            },
                            onCancel: { showFileImporter = false })
         }
-        .sheet(isPresented: $showSpotify) { SpotifySheet() }
+        .fullScreenCover(isPresented: $showSpotify) { SpotifySheet() }
         .onReceive(timer) { _ in
             if let p = player, p.isPlaying {
                 progress = p.currentTime
