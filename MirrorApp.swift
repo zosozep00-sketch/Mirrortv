@@ -1966,12 +1966,15 @@ struct MirrorTVApp: App {
 
 // MARK: - TV a telefono bloccato (la TV riproduce direttamente il file)
 
+// MARK: - TV a telefono bloccato (la TV riproduce direttamente il file)
+
 final class LockedCast: ObservableObject {
     static let shared = LockedCast()
     let port: UInt16 = 8081
     @Published private(set) var fileName: String?
 
-    private var listenFD: Int32 = -1
+    private var listener: NWListener?
+    private let netQueue = DispatchQueue(label: "MirrorTV.LockedCast", qos: .userInitiated)
     private var silence: AVAudioPlayer?
     private var keepAliveTimer: Timer?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
@@ -1985,7 +1988,9 @@ final class LockedCast: ObservableObject {
 
     private func setCurrent(_ url: URL?) {
         lock.lock(); current = url; lock.unlock()
-        fileName = url?.lastPathComponent
+        DispatchQueue.main.async {
+            self.fileName = url?.lastPathComponent
+        }
     }
 
     init() {
@@ -2013,14 +2018,15 @@ final class LockedCast: ObservableObject {
         setCurrent(url)
         CastAlert.shared.setUp()
         keepAlive()
-        if listenFD < 0 { openServer() }
+        if listener == nil { openServer() }
     }
 
     func stop() {
         keepAliveTimer?.invalidate()
         keepAliveTimer = nil
         endBgTask()
-        if listenFD >= 0 { close(listenFD); listenFD = -1 }
+        listener?.cancel()
+        listener = nil
         silence?.stop()
         silence = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -2029,7 +2035,7 @@ final class LockedCast: ObservableObject {
     }
 
     private func beginBgTask() {
-        guard fileName != nil, bgTask == .invalid else { return }
+        guard currentURL != nil, bgTask == .invalid else { return }
         bgTask = UIApplication.shared.beginBackgroundTask(withName: "MirrorTVLockedCast") { [weak self] in
             self?.endBgTask()
         }
@@ -2044,33 +2050,40 @@ final class LockedCast: ObservableObject {
 
     private func ensureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setActive(true)
     }
 
-    // Silenzio continuo + watchdog ogni 3s: impedisce ad iOS di sospendere il server HTTP a schermo bloccato
     private func keepAlive() {
         ensureAudioSession()
         if silence == nil {
+            let sampleRate = 44100
+            let samples = sampleRate // 1 secondo
+            let dataBytes = samples * 2
             var wav = Data()
             func text(_ s: String) { wav.append(contentsOf: Array(s.utf8)) }
             func num(_ v: Int, _ bytes: Int) {
                 for i in 0..<bytes { wav.append(UInt8((v >> (8 * i)) & 0xff)) }
             }
-            text("RIFF"); num(36 + 88200, 4); text("WAVEfmt ")
-            num(16, 4); num(1, 2); num(1, 2); num(44100, 4); num(88200, 4); num(2, 2); num(16, 2)
-            text("data"); num(88200, 4)
-            wav.append(Data(count: 88200))
+            text("RIFF"); num(36 + dataBytes, 4); text("WAVEfmt ")
+            num(16, 4); num(1, 2); num(1, 2); num(sampleRate, 4); num(dataBytes, 4); num(2, 2); num(16, 2)
+            text("data"); num(dataBytes, 4)
+            // Campione non-zero impercettibile (evita che iOS rilevi silenzio assoluto e sospenda l'app)
+            for i in 0..<samples {
+                let val: Int16 = (i % 2 == 0) ? 2 : -2
+                wav.append(UInt8(val & 0xff))
+                wav.append(UInt8((val >> 8) & 0xff))
+            }
             silence = try? AVAudioPlayer(data: wav)
             silence?.numberOfLoops = -1
-            silence?.volume = 0.01
+            silence?.volume = 0.05
             silence?.prepareToPlay()
         }
         silence?.play()
 
         keepAliveTimer?.invalidate()
-        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.fileName != nil else { return }
+        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.currentURL != nil else { return }
             if self.silence?.isPlaying != true {
                 self.ensureAudioSession()
                 self.silence?.play()
@@ -2082,67 +2095,49 @@ final class LockedCast: ObservableObject {
     }
 
     private func openServer() {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        guard let l = try? NWListener(using: params, on: nwPort) else { return }
+        l.newConnectionHandler = { [weak self] conn in
+            self?.handleConnection(conn)
         }
-        guard bound == 0, listen(fd, 8) == 0 else { close(fd); return }
-        listenFD = fd
-        Thread.detachNewThread { [self] in
-            while true {
-                let client = accept(fd, nil, nil)
-                if client < 0 { break }
-                Thread.detachNewThread { [self] in handle(client) }
+        l.start(queue: netQueue)
+        listener = l
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: netQueue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+            guard let self = self,
+                  let data = data,
+                  let url = self.currentURL else {
+                conn.cancel()
+                return
+            }
+            let request = String(decoding: data, as: UTF8.self)
+            let parts = request.split(separator: " ")
+            guard parts.count > 1 else { conn.cancel(); return }
+
+            if parts[1].hasPrefix("/media") {
+                self.sendFile(conn, url, request: request, headOnly: parts[0] == "HEAD")
+            } else {
+                let tag = ["mp3", "m4a", "aac", "wav"].contains(url.pathExtension.lowercased()) ? "audio" : "video"
+                let page = "<!doctype html><meta charset=utf-8><title>Mirror TV</title><body style='margin:0;background:#000'><\(tag) src='/media?t=\(Date().timeIntervalSince1970)' controls autoplay playsinline style='width:100vw;height:100vh'></\(tag)>"
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(page.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data((head + page).utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
             }
         }
     }
 
-    private func write(_ fd: Int32, _ data: Data) -> Bool {
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            var sent = 0
-            while sent < raw.count {
-                let n = send(fd, base + sent, raw.count - sent, 0)
-                if n <= 0 { return false }
-                sent += n
-            }
-            return true
-        }
-    }
-
-    private func handle(_ client: Int32) {
-        defer { close(client) }
-        var yes: Int32 = 1
-        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var buf = [UInt8](repeating: 0, count: 4096)
-        let n = recv(client, &buf, buf.count, 0)
-        guard n > 0, let url = currentURL else { return }
-        let request = String(decoding: buf[0..<n], as: UTF8.self)
-        let parts = request.split(separator: " ")
-        guard parts.count > 1 else { return }
-        if parts[1].hasPrefix("/media") {
-            sendFile(client, url, request: request, headOnly: parts[0] == "HEAD")
-        } else {
-            let tag = ["mp3", "m4a", "aac", "wav"].contains(url.pathExtension.lowercased()) ? "audio" : "video"
-            let page = "<!doctype html><meta charset=utf-8><title>Mirror TV</title><body style='margin:0;background:#000'><\(tag) src='/media?t=\(Date().timeIntervalSince1970)' controls autoplay style='width:100vw;height:100vh'></\(tag)>"
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(page.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-            _ = write(client, Data((head + page).utf8))
-        }
-    }
-
-    private func sendFile(_ client: Int32, _ url: URL, request: String, headOnly: Bool) {
+    private func sendFile(_ conn: NWConnection, _ url: URL, request: String, headOnly: Bool) {
         guard let file = try? FileHandle(forReadingFrom: url),
-              let size = try? file.seekToEnd(), size > 0 else { return }
-        defer { try? file.close() }
+              let size = try? file.seekToEnd(), size > 0 else {
+            conn.cancel()
+            return
+        }
         var first: UInt64 = 0
         var last = size - 1
         var partial = false
@@ -2159,22 +2154,48 @@ final class LockedCast: ObservableObject {
             }
         }
         guard first <= last else {
-            _ = write(client, Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(size)\r\nConnection: close\r\n\r\n".utf8))
+            try? file.close()
+            let err = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(size)\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(err.utf8), completion: .contentProcessed { _ in conn.cancel() })
             return
         }
         let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         var head = "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\nContent-Type: \(type)\r\nAccept-Ranges: bytes\r\nContent-Length: \(last - first + 1)\r\nConnection: close\r\n"
         if partial { head += "Content-Range: bytes \(first)-\(last)/\(size)\r\n" }
-        guard write(client, Data((head + "\r\n").utf8)), !headOnly,
-              (try? file.seek(toOffset: first)) != nil else { return }
-        var left = last - first + 1
-        while left > 0 {
-            guard let chunk = try? file.read(upToCount: Int(min(left, 262_144))), !chunk.isEmpty,
-                  write(client, chunk) else { return }
-            left -= UInt64(chunk.count)
+
+        conn.send(content: Data((head + "\r\n").utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil || headOnly || (try? file.seek(toOffset: first)) == nil {
+                try? file.close()
+                conn.cancel()
+                return
+            }
+            self?.streamChunks(conn: conn, file: file, remaining: last - first + 1)
+        })
+    }
+
+    private func streamChunks(conn: NWConnection, file: FileHandle, remaining: UInt64) {
+        if remaining == 0 {
+            try? file.close()
+            conn.cancel()
+            return
         }
+        let toRead = Int(min(remaining, 262_144))
+        guard let chunk = try? file.read(upToCount: toRead), !chunk.isEmpty else {
+            try? file.close()
+            conn.cancel()
+            return
+        }
+        conn.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                try? file.close()
+                conn.cancel()
+                return
+            }
+            self?.streamChunks(conn: conn, file: file, remaining: remaining - UInt64(chunk.count))
+        })
     }
 }
+
 
 struct LockedCastSection: View {
     @ObservedObject private var cast = LockedCast.shared
