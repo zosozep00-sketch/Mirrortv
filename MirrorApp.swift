@@ -262,8 +262,30 @@ class RemoteControlManager: ObservableObject {
     @Published var isPaused = false
     @Published var isFullscreen = false
     @Published var barHidden = false
+    @Published var isDimmed = false
 
     private var timer: Timer?
+    private var savedBrightness: CGFloat?
+
+    init() {
+        // Uscendo dall'app (o aprendo il Centro di Controllo) torna la luminosità normale
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.setDimmed(false)
+        }
+    }
+
+    // Abbassa solo la retroilluminazione: l'immagine inviata alla TV non cambia
+    func setDimmed(_ dimmed: Bool) {
+        if dimmed, savedBrightness == nil {
+            savedBrightness = UIScreen.main.brightness
+            UIScreen.main.brightness = 0
+        } else if !dimmed, let old = savedBrightness {
+            UIScreen.main.brightness = old
+            savedBrightness = nil
+        }
+        isDimmed = dimmed
+    }
 
     private var baseURL: String {
         let host = localIPAddress() ?? "127.0.0.1"
@@ -285,6 +307,9 @@ class RemoteControlManager: ObservableObject {
     func checkBroadcastStatus() {
         let active = UIScreen.main.isCaptured
         DispatchQueue.main.async {
+            // Niente blocco automatico mentre si trasmette (vale con MirrorTV in primo piano)
+            UIApplication.shared.isIdleTimerDisabled = active
+            if !active && self.isDimmed { self.setDimmed(false) }
             if self.isBroadcasting != active {
                 self.isBroadcasting = active
                 self.isMinimized = true
@@ -433,6 +458,7 @@ struct RemoteControlView: View {
                     header
                     commandGrid
                     fullscreenButton
+                    dimButton
                     settingsBox
                     minimizeButton
                     stopButton
@@ -552,6 +578,25 @@ struct RemoteControlView: View {
             }
             .frame(maxWidth: .infinity).padding(.vertical, 14)
             .background(remote.isFullscreen ? Color.green.opacity(0.25) : Color(.systemGray6))
+            .cornerRadius(14)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal)
+    }
+
+    private var dimButton: some View {
+        Button {
+            remote.setDimmed(!remote.isDimmed)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: remote.isDimmed ? "sun.max.fill" : "moon.fill")
+                    .font(.title2)
+                BilingualLabel(it: remote.isDimmed ? "Ripristina Luminosità" : "Schermo Scuro (non bloccare)",
+                               en: remote.isDimmed ? "Restore Brightness" : "Dim Screen (don't lock)",
+                               font: .callout.bold())
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 14)
+            .background(Color(.systemGray6))
             .cornerRadius(14)
         }
         .buttonStyle(.plain)
