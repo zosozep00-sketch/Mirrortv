@@ -1116,25 +1116,30 @@ struct DocumentPicker: UIViewControllerRepresentable {
 final class SpotifyWeb: NSObject, ObservableObject, WKUIDelegate, WKNavigationDelegate {
     static let shared = SpotifyWeb()
     @Published var status = "Caricamento..."
+    // true = grandezza da telefono; false = sito desktop rimpicciolito
+    @Published var mobile = true
+
+    private var userAgent: String {
+        mobile
+            ? "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+            : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    }
+
+    func switchMode() {
+        mobile.toggle()
+        webView.customUserAgent = userAgent
+        reload()
+    }
 
     lazy var webView: WKWebView = {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
-        // La pagina desktop viene rimpicciolita per stare tutta nello schermo verticale.
-        // Valore più alto = tutto più piccolo; più basso = più grande.
-        let fit = """
-        var m = document.querySelector('meta[name=viewport]');
-        if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head.appendChild(m); }
-        m.content = 'width=820';
-        """
-        config.userContentController.addUserScript(
-            WKUserScript(source: fit, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         let view = WKWebView(frame: .zero, configuration: config)
         view.uiDelegate = self
         view.navigationDelegate = self
         view.allowsBackForwardNavigationGestures = true
-        view.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        view.customUserAgent = userAgent
         load(in: view)
         return view
     }()
@@ -1149,6 +1154,12 @@ final class SpotifyWeb: NSObject, ObservableObject, WKUIDelegate, WKNavigationDe
     func reload() { load(in: webView) }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let width = mobile ? "device-width, initial-scale=1" : "820"
+        webView.evaluateJavaScript("""
+        var m = document.querySelector('meta[name=viewport]');
+        if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head.appendChild(m); }
+        m.content = 'width=\(width)';
+        """)
         // Controllo se la pagina ha davvero del testo visibile
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
             webView.evaluateJavaScript("document.body ? document.body.innerText.trim().length : 0") { result, _ in
@@ -1195,6 +1206,7 @@ struct SpotifySheet: View {
                 }
                 HStack(spacing: 20) {
                     Button("Ricarica") { web.reload() }
+                    Button(web.mobile ? "Vista desktop" : "Vista telefono") { web.switchMode() }
                     Button("Apri app Spotify") {
                         if let url = URL(string: "spotify://") { UIApplication.shared.open(url) }
                     }
@@ -1324,6 +1336,14 @@ struct MusicPlayerView: View {
                 .padding(.horizontal)
 
                 if !tracks.isEmpty {
+                    Button("Tutta la playlist sulla TV (telefono bloccato)") {
+                        player?.pause()
+                        isPlaying = false
+                        LockedCast.shared.startPlaylist(tracks.compactMap { $0.fileName }.map { AppStorageFiles.url(for: $0) })
+                        showCastInfo = true
+                    }
+                    .buttonStyle(.borderedProminent)
+
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             BilingualLabel(it: "Playlist salvata", en: "Saved tracklist", font: .subheadline.bold(), alignment: .leading)
@@ -2125,6 +2145,23 @@ final class LockedCast: ObservableObject {
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private let lock = NSLock()
     private var current: URL?
+    private var playlist: [URL] = []
+
+    private var currentList: [URL] {
+        lock.lock(); defer { lock.unlock() }
+        return playlist
+    }
+
+    private func setPlaylist(_ urls: [URL]) {
+        lock.lock(); playlist = urls; lock.unlock()
+    }
+
+    // Tutti i brani di seguito: la TV passa da sola al successivo
+    func startPlaylist(_ urls: [URL]) {
+        guard let first = urls.first else { return }
+        start(first)
+        setPlaylist(urls)
+    }
 
     private var currentURL: URL? {
         lock.lock(); defer { lock.unlock() }
@@ -2160,6 +2197,7 @@ final class LockedCast: ObservableObject {
     }
 
     func start(_ url: URL) {
+        setPlaylist([])
         setCurrent(url)
         CastAlert.shared.setUp()
         keepAlive()
@@ -2265,10 +2303,33 @@ final class LockedCast: ObservableObject {
             guard parts.count > 1 else { conn.cancel(); return }
 
             if parts[1].hasPrefix("/media") {
-                self.sendFile(conn, url, request: request, headOnly: parts[0] == "HEAD")
+                let list = self.currentList
+                var file = url
+                if let value = parts[1].components(separatedBy: "i=").last,
+                   let index = Int(value), list.indices.contains(index) {
+                    file = list[index]
+                }
+                self.sendFile(conn, file, request: request, headOnly: parts[0] == "HEAD")
             } else {
                 let tag = ["mp3", "m4a", "aac", "wav"].contains(url.pathExtension.lowercased()) ? "audio" : "video"
-                let page = "<!doctype html><meta charset=utf-8><title>Mirror TV</title><body style='margin:0;background:#000'><\(tag) src='/media?t=\(Date().timeIntervalSince1970)' controls autoplay playsinline style='width:100vw;height:100vh'></\(tag)>"
+                let count = self.currentList.count
+                let single = "<!doctype html><meta charset=utf-8><title>Mirror TV</title><body style='margin:0;background:#000'><\(tag) src='/media?t=\(Date().timeIntervalSince1970)' controls autoplay playsinline style='width:100vw;height:100vh'></\(tag)>"
+                let queue = """
+                <!doctype html><meta charset=utf-8><title>Mirror TV</title>
+                <body style='margin:0;background:#000;color:#fff;font:32px sans-serif;text-align:center'>
+                <p id=n></p><audio id=a controls autoplay style='width:90vw'></audio>
+                <script>
+                var a = document.getElementById('a'), i = 0, total = \(count);
+                function play() {
+                  a.src = '/media?i=' + i;
+                  document.getElementById('n').textContent = 'Brano ' + (i + 1) + ' di ' + total;
+                  a.play();
+                }
+                a.onended = function () { i = (i + 1) % total; play(); };
+                play();
+                </script>
+                """
+                let page = count > 0 ? queue : single
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(page.utf8.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                 conn.send(content: Data((head + page).utf8), completion: .contentProcessed { _ in
                     conn.cancel()
