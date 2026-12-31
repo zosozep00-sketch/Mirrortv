@@ -1768,6 +1768,7 @@ struct IPTVChannel: Identifiable {
 
 struct IPTVCastView: View {
     @StateObject private var store = RecentsStore(key: "recents.iptv", limit: 60)
+    @StateObject private var favorites = RecentsStore(key: "favorites.iptv", limit: 100)
     @State private var iptvLink = ""
     @State private var channels: [IPTVChannel] = []
     @State private var selectedChannel: IPTVChannel?
@@ -1787,10 +1788,15 @@ struct IPTVCastView: View {
             .padding(.horizontal).padding(.top, 8)
 
             VStack(spacing: 8) {
-                TextField("Incolla link .m3u, .m3u8, .ts o stream / Paste IPTV URL", text: $iptvLink)
-                    .textFieldStyle(.roundedBorder)
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
+                HStack(spacing: 8) {
+                    TextField("Incolla link .m3u, .m3u8, .ts o stream / Paste IPTV URL", text: $iptvLink)
+                        .textFieldStyle(.roundedBorder)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    Button { addFavorite(iptvLink) } label: {
+                        Image(systemName: "star.fill").font(.title2).foregroundColor(.yellow)
+                    }
+                }
 
                 HStack(spacing: 10) {
                     Button { openLink(iptvLink) } label: {
@@ -1816,6 +1822,20 @@ struct IPTVCastView: View {
             if isLoading { ProgressView("Caricamento canali / Loading...") }
 
             List {
+                Section(header: Text("Preferiti / Favorites")) {
+                    ForEach(favorites.items) { item in
+                        Button { openRecent(item) } label: {
+                            HStack {
+                                Image(systemName: "star.fill").foregroundColor(.yellow)
+                                Text(item.title).font(.subheadline).lineLimit(1)
+                                Spacer()
+                                Image(systemName: "play.circle").foregroundColor(.blue)
+                            }
+                        }
+                    }
+                    .onDelete { offsets in favorites.remove(atOffsets: offsets) }
+                }
+
                 if !channels.isEmpty {
                     Section(header: Text("Canali / Channels")) {
                         ForEach(channels) { ch in
@@ -1857,6 +1877,7 @@ struct IPTVCastView: View {
             }
             .listStyle(.plain)
         }
+        .onAppear { addDefaultFavorite() }
         .sheet(isPresented: $showFileImporter) {
             DocumentPicker(contentTypes: [.data, .text],
                            onPick: { urls in
@@ -1878,6 +1899,23 @@ struct IPTVCastView: View {
                 UniversalVideoPlayerSheet(url: url, title: ch.name)
             }
         }
+    }
+
+    // Inserito una volta sola: se lo elimini non ricompare
+    func addDefaultFavorite() {
+        let key = "favorites.iptv.seeded"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        favorites.add(RecentItem(kind: .link, title: "Tv Digitale Terrestre", fileName: nil,
+                                 urlString: "https://davidefulgione.com/tv.m3u"), atFront: false)
+        UserDefaults.standard.set(true, forKey: key)
+    }
+
+    func addFavorite(_ raw: String) {
+        let link = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !link.isEmpty, let url = URL(string: link),
+              !favorites.items.contains(where: { $0.urlString == link }) else { return }
+        favorites.add(RecentItem(kind: .link, title: url.host ?? link, fileName: nil, urlString: link),
+                      atFront: false)
     }
 
     func remember(link: String, title: String) {
