@@ -897,6 +897,7 @@ final class RecentsStore: ObservableObject {
 
 struct SafariWebView: UIViewRepresentable {
     let urlString: String
+    var token: Int = 0
     @Binding var detectedVideoURL: String?
     var onPageLoaded: (String, String) -> Void = { _, _ in }
 
@@ -917,7 +918,8 @@ struct SafariWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.parent = self
-        if context.coordinator.lastLoaded != urlString {
+        if context.coordinator.lastLoaded != urlString || context.coordinator.lastToken != token {
+            context.coordinator.lastToken = token
             context.coordinator.lastLoaded = urlString
             load(urlString, in: webView)
         }
@@ -939,6 +941,7 @@ struct SafariWebView: UIViewRepresentable {
     class Coordinator: NSObject, WKNavigationDelegate {
         var parent: SafariWebView
         var lastLoaded = ""
+        var lastToken = 0
 
         init(_ parent: SafariWebView) { self.parent = parent }
 
@@ -998,11 +1001,65 @@ struct BrowserHistorySheet: View {
 
 struct WebBrowserCastView: View {
     @StateObject private var history = RecentsStore(key: "recents.web", limit: 100)
-    @State private var inputURL: String = UserDefaults.standard.string(forKey: "browser.lastURL") ?? "youtube.com"
-    @State private var activeURL: String = UserDefaults.standard.string(forKey: "browser.lastURL") ?? "youtube.com"
+    @State private var inputURL: String = "google.com"
+    @State private var activeURL: String = "google.com"
     @State private var detectedVideoURL: String? = nil
     @State private var showFullPlayer = false
     @State private var showHistory = false
+    @State private var loadToken = 0
+    @StateObject private var favorites = RecentsStore(key: "favorites.web", limit: 100)
+
+    private func open(_ link: String) {
+        inputURL = link
+        activeURL = link
+        detectedVideoURL = nil
+        loadToken += 1
+    }
+
+    // Inseriti una volta sola: se ne elimini uno non ricompare
+    private func addDefaultFavorites() {
+        let key = "favorites.web.seeded"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        let defaults = [("YouTube", "https://www.youtube.com"),
+                        ("RaiPlay", "https://www.raiplay.it"),
+                        ("Mediaset Infinity", "https://mediasetinfinity.mediaset.it")]
+        for (title, link) in defaults {
+            favorites.add(RecentItem(kind: .link, title: title, fileName: nil, urlString: link), atFront: false)
+        }
+        UserDefaults.standard.set(true, forKey: key)
+    }
+
+    // Aggiunge la pagina aperta ai preferiti
+    private func addCurrentToFavorites() {
+        guard let page = history.items.first, let link = page.urlString,
+              !favorites.items.contains(where: { $0.urlString == link }) else { return }
+        favorites.add(RecentItem(kind: .link, title: page.title, fileName: nil, urlString: link), atFront: false)
+    }
+
+    private var favoritesBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button { addCurrentToFavorites() } label: {
+                    Image(systemName: "star.fill").foregroundColor(.yellow).padding(8)
+                }
+                ForEach(favorites.items) { item in
+                    Button(item.title) {
+                        if let link = item.urlString { open(link) }
+                    }
+                    .font(.caption.bold())
+                    .lineLimit(1)
+                    .buttonStyle(.bordered)
+                    .contextMenu {
+                        Button(role: .destructive) { favorites.remove(item) } label: {
+                            Label("Elimina", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal)
+        }
+        .onAppear { addDefaultFavorites() }
+    }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -1020,6 +1077,8 @@ struct WebBrowserCastView: View {
                 }
             }
             .padding(.horizontal).padding(.top, 8)
+
+            favoritesBar
 
             HStack {
                 BilingualLabel(it: "Naviga e guarda a schermo intero sulla TV",
@@ -1051,7 +1110,7 @@ struct WebBrowserCastView: View {
                 }
             }
 
-            SafariWebView(urlString: activeURL, detectedVideoURL: $detectedVideoURL, onPageLoaded: { url, title in
+            SafariWebView(urlString: activeURL, token: loadToken, detectedVideoURL: $detectedVideoURL, onPageLoaded: { url, title in
                 UserDefaults.standard.set(url, forKey: "browser.lastURL")
                 history.add(RecentItem(kind: .link,
                                        title: title.isEmpty ? url : title,
